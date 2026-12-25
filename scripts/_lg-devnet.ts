@@ -44,7 +44,8 @@ const RM = new PublicKey(mani.rewardModule), INSM = new PublicKey(mani.insurance
 const vi = mani.ammVault.vault, PV = new PublicKey(vi.program), VAULT = new PublicKey(vi.state), LP = new PublicKey(vi.portfolio), CTX = new PublicKey(mani.ammVault.ctx);
 const DEXV = deriveDexVault(P, DEX)[0], VA: VaultAccounts = { dex: DEX, mint: MINT, vault: DEXV };
 const SYMS = ["BTC", "ETH"] as const;
-const LG_ROUND = process.env.LG_ROUND ?? "n";   // row-id prefix of our exit phases (normal pass "n", wind-down pass "w") type Sym = (typeof SYMS)[number];
+const LG_ROUND = process.env.LG_ROUND ?? "n";   // row-id prefix of our exit phases (normal pass "n", wind-down pass "w")
+type Sym = (typeof SYMS)[number];
 const MK = (s: string) => new PublicKey(mani.markets[s].market), CFG = (s: string) => new PublicKey(mani.markets[s].adapterCfg), FEED = (s: string) => mockFeedFor(s);
 const INS = (s: string) => mani.markets[s].insuranceAuth, BUF = (s: string) => mani.markets[s].bufferAuth;   // module mode: the pool PDAs
 const say = (l: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${maskSecrets(l)}`);

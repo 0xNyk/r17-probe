@@ -149,7 +149,7 @@ test("a liquidation 3 % away is reached with a push on every tick under the prod
   while (w.mark - spot > 60_000_000n && ticks < 200) {   // to within 10 bps
     w.slot += 5; w.now += 2_000; ticks++;
     const r = await k.tick();
-    if (r.kind === "push") { pushes++; w.mark = r.event!.price; w.last = w.slot; }
+    if (r.kind === "push") { pushes++; w.mark = r.event!.price; w.last = BigInt(w.slot); }
   }
   assert.equal(pushes, ticks); assert.ok(pushes >= 55 && pushes <= 65, `${pushes}`);
 });
