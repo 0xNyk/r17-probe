@@ -69,7 +69,10 @@ test("the taker is on the same side or empty there, and has money for the initia
   const opposite = portfolio(40, 1000n * USD, [leg(m, SHORT, 1n)]);
   const found = keeper.takerFor([poor, opposite, rich], x, m);
   assert.ok(found!.taker.key.equals(key(20)));
-  assert.equal(found!.contracts, 20n * COIN); // $100 at 5% is $2,000, which is 20 coins
+  // $100 at 5% is $2,000, less the $1 floor; at a fee of 0 that is 19.8 coins
+  assert.equal(found!.contracts, 19_800_000n);
+  // and the fee comes off the same money: at 2 bps it is 19.79 coins
+  assert.equal(keeper.affordable(100n * USD, market({ tradeFeeBps: 2n })), 19_721_115n);
   assert.equal(keeper.takerFor([opposite, portfolio(50, 0n, [])], x, m), null);
   // a flat place that still holds an unpaid gain is no obstacle
   const flat = portfolio(60, 100n * USD, [leg(m, 0, 0n, { posPnl: USD })]);

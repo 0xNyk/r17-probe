@@ -112,10 +112,16 @@ export function takeable(p: Portfolio, markets: Markets, slot: bigint): Leg[] {
 /** Money that `p` can put into new positions: what its initial margins leave. Unpaid gains are not counted. */
 export const spare = (p: Portfolio) => max(p.capital + p.totalLockedMm - p.totalIm, 0n);
 
-/** About how many contracts this money carries at the market's initial margin. Asking for more than needed is fine. */
+/**
+ * About how many contracts this money carries at the market's initial margin and the trade fee. Asking for more than
+ * needed is fine, so this may understate; it must not overstate, or the takeover is proposed for more than the money
+ * carries and Core refuses it. `minMm` is a floor on the margin of any position, so it is reserved first, and the fee
+ * the taker pays on the contracts is reserved with it. A side that was cut adds up to one smallest unit per two coins
+ * on top, which is left out.
+ */
 export function affordable(money: bigint, m: Market): bigint {
   if (m.markPrice === 0n || money <= m.minMm) return 0n;
-  return (money * BPS * COIN) / (m.imBps * m.markPrice);
+  return ((money - m.minMm) * BPS * COIN) / ((m.imBps + m.tradeFeeBps) * m.markPrice);
 }
 
 /**
