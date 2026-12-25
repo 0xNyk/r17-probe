@@ -146,10 +146,7 @@ export function takeoverSteps(d: core.DexKeys, a: {
 
 // ---- selling what was taken over ----
 
-/**
- * `Positions.contracts`: the contracts a position still stands for. Fewer than its units on a side that was cut, so
- * this is what a sale can close; the rest are dust that only `clearPosition` removes once this is 0.
- */
+/** `Positions.contracts`: fewer than the units on a side that was cut. A sale can close this; `clearPosition` takes the rest once it is 0. */
 export function contractsOf(l: Leg, m: Market): bigint {
   const [all, units] = l.side === LONG ? [m.oiLong, m.rawBasisLong] : [m.oiShort, m.rawBasisShort];
   return units <= all ? l.rawBasis : (l.rawBasis * all) / units;
