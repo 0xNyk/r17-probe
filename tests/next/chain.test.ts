@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Connection, Keypair, SystemProgram, type VersionedTransaction } from "@solana/web3.js";
-import { attempt, readAll, refusal } from "../../src/next/chain.js";
+import { attempt, connect, readAll, refusal } from "../../src/next/chain.js";
 import { MARKET_SIZE, PORTFOLIO_SIZE } from "../../src/next/records.js";
 import { key } from "./world.js";
 
@@ -73,4 +73,71 @@ for (const end of ["confirmed", "expired"]) test(`the same transaction is sent a
   const n = sent.length;
   await pause(20);
   assert.deepEqual([sent.length, new Set(sent).size], [n, 1]);
+});
+
+test("connect attaches an abort signal with timeout to fetch", async () => {
+  const seen: AbortSignal[] = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (_input, init) => {
+    if (init?.signal) seen.push(init.signal);
+    return new Response(JSON.stringify({ jsonrpc: "2.0", result: 1, id: "1" }), { headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await connect("http://127.0.0.1:8899", 40).getSlot();
+    assert.equal(seen.length > 0, true);
+    assert.equal(seen[0] instanceof AbortSignal, true);
+    assert.equal(seen[0].aborted, false);
+    await new Promise((done) => setTimeout(done, 60));
+    assert.equal(seen[0].aborted, true);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("attempt does not hang when confirmation stalls past its deadline", async () => {
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  const base = {
+    getLatestBlockhashAndContext: async () => ({ context: { slot: 5 }, value: { blockhash: key(1).toBase58(), lastValidBlockHeight: 9 } }),
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 100 } }),
+    sendTransaction: async () => "sig",
+  };
+  const payer = Keypair.generate();
+  const steps = [SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: key(2), lamports: 1 })];
+  const stalled = { ...base, getSignatureStatuses: async () => ({ value: [null] }) } as unknown as Connection;
+  const hung = { ...base, confirmTransaction: () => new Promise(() => {}) } as unknown as Connection;
+  const t0 = Date.now();
+  await assert.rejects(attempt(stalled, payer, steps, { live: true, confirmMs: 80, resendMs: 20 }), /not confirmed within 80 ms/);
+  await assert.rejects(attempt(hung, payer, steps, { live: true, confirmMs: 80, resendMs: 20 }), /not confirmed within 80 ms/);
+  assert.equal(Date.now() - t0 < 1_000, true);
+  await pause(40);
+});
+
+test("confirmation via getSignatureStatuses captures the confirmed slot", async () => {
+  let asked = 0;
+  const conn = {
+    getLatestBlockhashAndContext: async () => ({ context: { slot: 5 }, value: { blockhash: key(1).toBase58(), lastValidBlockHeight: 9 } }),
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 100 } }),
+    sendTransaction: async () => "sig",
+    getSignatureStatuses: async () => {
+      asked++;
+      return asked < 2
+        ? { context: { slot: 1 }, value: [null] }
+        : { context: { slot: 9 }, value: [{ slot: 9, confirmations: 1, confirmationStatus: "confirmed", err: null }] };
+    },
+  } as unknown as Connection;
+  const payer = Keypair.generate();
+  const steps = [SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: key(2), lamports: 1 })];
+  assert.deepEqual(await attempt(conn, payer, steps, { live: true, confirmMs: 2_000 }), { kind: "sent", signature: "sig", slot: 9 });
+});
+
+test("confirmation falls back to confirmTransaction and captures the confirmed slot", async () => {
+  const conn = {
+    getLatestBlockhashAndContext: async () => ({ context: { slot: 5 }, value: { blockhash: key(1).toBase58(), lastValidBlockHeight: 9 } }),
+    simulateTransaction: async () => ({ value: { err: null, unitsConsumed: 100 } }),
+    sendTransaction: async () => "sig",
+    confirmTransaction: async () => ({ context: { slot: 6 }, value: { err: null } }),
+  } as unknown as Connection;
+  const payer = Keypair.generate();
+  const steps = [SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: key(2), lamports: 1 })];
+  assert.deepEqual(await attempt(conn, payer, steps, { live: true }), { kind: "sent", signature: "sig", slot: 6 });
 });

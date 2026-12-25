@@ -6,6 +6,19 @@ import type { At } from "./keeper.js";
 import { MARKET_SIZE, PORTFOLIO_SIZE, isRecord, readMarket, readPortfolio, type Market, type Portfolio } from "./records.js";
 
 const BATCH = 100;
+const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
+
+/** An HTTP connection whose requests give up after `timeoutMs`. A caller-provided `init.signal` is kept. */
+export function connect(url: string, timeoutMs = 4_000): Connection {
+  return new Connection(url, {
+    commitment: "confirmed",
+    fetch: (input, init) => {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+      return fetch(input, { ...init, signal });
+    },
+  });
+}
 
 export interface Seen { slot: bigint; markets: Map<string, Market>; portfolios: At<Portfolio>[] }
 
@@ -63,7 +76,7 @@ const MOST_UNITS = 1_400_000;
 
 /** Simulates, and with `live` sends and waits. An error of the network is thrown; then it is unknown whether it landed. */
 export async function attempt(conn: Connection, payer: Keypair, steps: TransactionInstruction[], o: {
-  live: boolean; signers?: Keypair[]; minContextSlot?: number; resendMs?: number;
+  live: boolean; signers?: Keypair[]; minContextSlot?: number; resendMs?: number; confirmMs?: number;
 }): Promise<Outcome> {
   const { value: block, context } = await conn.getLatestBlockhashAndContext("confirmed");
   const signers = [...new Map([payer, ...(o.signers ?? [])].map((k) => [k.publicKey.toBase58(), k])).values()];
@@ -88,7 +101,39 @@ export async function attempt(conn: Connection, payer: Keypair, steps: Transacti
   // The same signed transaction again until it is confirmed or expires: it can land only once, and one that got lost
   // would hold up everything after it.
   const again = setInterval(() => { send().catch(() => {}); }, o.resendMs ?? 2_000);
-  const { value: done, context: at } = await conn.confirmTransaction({ signature, ...block }, "confirmed")
-    .finally(() => clearInterval(again));
-  return done.err ? { kind: "refused", ...refusal(done.err) } : { kind: "sent", signature, slot: at.slot };
+  try {
+    const done = await waitConfirmed(conn, signature, block, o.confirmMs ?? 12_000);
+    return done.err ? { kind: "refused", ...refusal(done.err) } : { kind: "sent", signature, slot: done.slot };
+  } finally {
+    clearInterval(again);
+  }
+}
+
+/** Polls until the signature is confirmed or the deadline. Mocks that only implement `confirmTransaction` still work. */
+async function waitConfirmed(conn: Connection, signature: string, block: { blockhash: string; lastValidBlockHeight: number },
+  confirmMs: number): Promise<{ err: unknown; slot: number }> {
+  if (typeof conn.getSignatureStatuses !== "function") {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timed = new Promise<never>((_, fail) => {
+        t = setTimeout(() => fail(new Error(`not confirmed within ${confirmMs} ms`)), confirmMs);
+      });
+      const { value, context } = await Promise.race([
+        conn.confirmTransaction({ signature, ...block }, "confirmed"),
+        timed,
+      ]);
+      return { err: value.err, slot: context.slot };
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  const t0 = Date.now();
+  while (Date.now() - t0 < confirmMs) {
+    await sleep(Math.min(300, Math.max(1, confirmMs - (Date.now() - t0))));
+    const st = (await conn.getSignatureStatuses([signature]).catch(() => null))?.value[0];
+    if (st?.err) return { err: st.err, slot: st.slot };
+    if (st && (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized"))
+      return { err: null, slot: st.slot };
+  }
+  throw new Error(`not confirmed within ${confirmMs} ms`);
 }
