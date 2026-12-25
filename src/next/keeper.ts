@@ -100,7 +100,7 @@ export function takeable(p: Portfolio, markets: Markets, slot: bigint): Leg[] {
   const isShort = p.capital + p.totalLockedMm + gains < p.totalMm;
   const lacks = (l: Leg) => l.cachedMm - l.lockedMm;
   return p.legs
-    .filter((l) => l.side !== FLAT && counts(l) && l.lockedMm < l.cachedMm &&
+    .filter((l) => l.side !== FLAT && counts(l) && contractsOf(l, marketOf(markets, l)) > 0n && l.lockedMm < l.cachedMm &&
       (isShort || p.capital + l.lockedMm + l.posPnl < (l.cachedMm * 3n) / 5n))
     // lacks / margin, without a division
     .sort((a, b) => {
@@ -132,16 +132,21 @@ export function takerFor(takers: At<Portfolio>[], l: Leg, m: Market): { taker: A
   return fitting[0] ?? null;
 }
 
-/** Both have to be up to date in the same transaction, so both are refreshed in it. */
+/** Both have to be up to date in the same transaction, so both are refreshed in it. Refreshing the taker can pay a
+ * shared market's pool into the loser's unpaid gain, so the loser is refreshed again when that gain is still there. */
 export function takeoverSteps(d: core.DexKeys, a: {
   market: PublicKey; loser: At<Portfolio>; taker: At<Portfolio>; contracts: bigint;
 }): TransactionInstruction[] {
-  return [
+  const steps = [
     core.refresh(d, a.loser.key, a.loser.value),
     core.refresh(d, a.taker.key, a.taker.value),
-    core.takeover(d, { market: a.market, loserKey: a.loser.key, loser: a.loser.value, takerKey: a.taker.key,
-      taker: a.taker.value, contracts: a.contracts }),
   ];
+  // a FLAT leg is paid and deleted by the first refresh, so a second one would not match the portfolio
+  if (a.loser.value.legs.every((l) => l.side !== FLAT) && a.loser.value.legs.some((l) => l.posPnl > 0n))
+    steps.push(core.refresh(d, a.loser.key, a.loser.value));
+  steps.push(core.takeover(d, { market: a.market, loserKey: a.loser.key, loser: a.loser.value, takerKey: a.taker.key,
+    taker: a.taker.value, contracts: a.contracts }));
+  return steps;
 }
 
 // ---- selling what was taken over ----

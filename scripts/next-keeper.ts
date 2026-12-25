@@ -20,7 +20,6 @@ import { attempt, findAll, readAll, type Outcome, type Seen } from "../src/next/
 import type { DexKeys } from "../src/next/core.js";
 import { feedsOf, type Feed } from "../src/next/feed.js";
 import { POLICY, gapBps, wanted } from "../src/next/prices.js";
-import { readPropAmm } from "../src/next/records.js";
 import { tending } from "../src/next/tend.js";
 
 const file = process.argv[2];
@@ -60,10 +59,8 @@ let priced: Feed[] = [];
 /** One step of the mark towards the feed. */
 const givePrice = (f: Feed, why: string) => feeds.withGoodFeed(f, f.maxFeedAge, `${f.symbol} price (${why})`,
   [feeds.record(f), adapter.crank(oracle, d.program, f.adapter, f.market)]);
-async function show(market: PublicKey, amm: { program: PublicKey; context: PublicKey }) {
-  const account = await conn.getAccountInfo(amm.context);
-  if (!account) throw new Error("the maker names no matcher");
-  return feeds.show(priced, [market], { ...amm, maxAge: readPropAmm(account.data).maxAge });
+async function show(market: PublicKey, amm: { program: PublicKey; context: PublicKey; maxAge: bigint }) {
+  return feeds.show(priced, [market], amm);
 }
 
 const { visitAll, takeOver, matcherOf, sellOff } = tending({ conn, d, live: LIVE, self: payer.publicKey,
@@ -77,6 +74,7 @@ async function main() {
   let keys: PublicKey[] = [], foundAt = 0, saidAt = 0, failures = 0;
   const read = () => readAll(conn, d.program, keys, ours || undefined);
   keys = await findAll(conn, d.program, d.dex);
+  foundAt = Date.now();
   await matcherOf(await read()); // wrong settings end it here, not when something has to be sold
 
   const visit = async () => {
@@ -111,8 +109,8 @@ async function main() {
       }
       seen = await visitAll(wants.size && LIVE ? await read() : seen, read);
     } else log(`ALARM: only ${(lamports / 1e9).toFixed(4)} SOL left: takeovers only`);
-    await takeOver(seen);
-    await sellOff(LIVE ? await read() : seen);
+    seen = await takeOver(seen, read);
+    await sellOff(seen, read);
   };
 
   for (;;) {

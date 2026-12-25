@@ -1,7 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import type { Connection, PublicKey, TransactionInstruction } from "@solana/web3.js";
+import type { Outcome, Seen } from "../../src/next/chain.js";
 import * as keeper from "../../src/next/keeper.js";
+import { wanted } from "../../src/next/prices.js";
 import * as rec from "../../src/next/records.js";
+import { tending } from "../../src/next/tend.js";
 import { COIN, K0, LONG, SHORT, USD, key, known, leg, market, portfolio } from "./world.js";
 
 test("margins: 2.5% of the value, the market's minimum, and a cushion on a side that was cut", () => {
@@ -111,4 +115,128 @@ test("a sale refreshes both, only reduces, and gets smaller down to one unit", (
   assert.equal(steps[2].data.readBigUInt64LE(3), 7n);
   assert.ok(steps[2].keys[1].pubkey.equals(seller.key) && steps[2].keys[3].pubkey.equals(maker.key));
   assert.deepEqual([keeper.smaller(100n), keeper.smaller(3n)], [[100n, 25n, 6n], [3n]]);
+});
+
+test("a dead leg after a cut is not taken over, does not starve a live one, and does not ask for a price", () => {
+  const cut = market({ lastOracleSlot: 1000n, oiLong: 1n, rawBasisLong: 100n * COIN });
+  const liveM = market({ lastOracleSlot: 1000n, marketId: 2n });
+  const dead = { ...leg(cut, LONG, 1n), rawBasis: 1n, cachedMm: 100n * USD, cachedIm: 200n * USD, lockedMm: 0n };
+  const live = leg(liveM, LONG, 10n, { lockedMm: 24n * USD });
+  assert.ok(dead.rawBasis > 0n && keeper.contractsOf(dead, cut) === 0n && dead.lockedMm < dead.cachedMm);
+  const onlyDead = portfolio(10, 50n * USD, [dead]);
+  assert.deepEqual(keeper.takeable(onlyDead.value, known(cut), 1001n), []);
+  const both = portfolio(11, 0n, [dead, live]);
+  assert.deepEqual(keeper.takeable(both.value, known(cut, liveM), 1001n).map((l) => l.marketId), [2n]);
+  const prices = new Map([[key(1).toBase58(), 99n * USD], [key(2).toBase58(), 100n * USD]]);
+  assert.equal(wanted([onlyDead], known(cut), prices, 1001n, new Set()).get(key(1).toBase58()), undefined);
+});
+
+test("a takeover refreshes the loser again only when a gain can be paid and no flat leg would vanish", () => {
+  const m = market(), other = market({ marketId: 2n });
+  const d = { program: key(80), dex: key(90), mint: key(81), vault: key(82) };
+  const steps = (legs: rec.Leg[]) => keeper.takeoverSteps(d, {
+    market: key(1), loser: portfolio(10, 0n, legs), taker: portfolio(20, USD, []), contracts: 7n,
+  }).map((s) => s.data[0]);
+  assert.deepEqual(steps([leg(m, LONG, 10n, { posPnl: USD })]), [10, 10, 10, 15]);
+  assert.deepEqual(steps([leg(m, LONG, 10n)]), [10, 10, 15]);
+  assert.deepEqual(steps([leg(m, LONG, 10n, { posPnl: USD }), leg(other, 0, 0n, { posPnl: USD })]), [10, 10, 15]);
+});
+
+const d = { program: key(80), dex: key(90), mint: key(81), vault: key(82) };
+const matcherProgram = key(70), matcherCtx = key(71), self = key(99);
+const ammData = (() => {
+  const data = Buffer.alloc(rec.PROP_AMM_SIZE);
+  data.write("MRET", 0, "latin1");
+  data.writeBigUInt64LE(30n, rec.PROP_AMM.maxAge[1]);
+  return data;
+})();
+const conn = { getAccountInfo: async () => ({ owner: matcherProgram, data: ammData }) } as unknown as Connection;
+const seenOf = (markets: rec.Market[], portfolios: keeper.At<rec.Portfolio>[], slot = 0n): Seen =>
+  ({ slot, markets: known(...markets), portfolios });
+const refreshMarkets = (steps: TransactionInstruction[], who: PublicKey) => {
+  const ix = steps.find((s) => s.data[0] === 10 && s.keys[1].pubkey.equals(who));
+  return ix ? ix.keys.slice(2).map((k) => k.pubkey.toBase58()) : [];
+};
+
+test("takeOver re-reads after the first sent takeover so the next one refreshes the taker's new market", async () => {
+  const a = market(), b = market({ marketId: 2n });
+  const taker0 = portfolio(20, 1000n * USD, []);
+  const loserA = portfolio(10, 0n, [leg(a, LONG, 10n, { lockedMm: 24n * USD })]);
+  const loserB = portfolio(11, 0n, [leg(b, LONG, 10n, { lockedMm: 24n * USD })]);
+  const maker = portfolio(30, USD, []);
+  maker.value.matcherCtx = matcherCtx;
+  let current = seenOf([a, b], [taker0, loserA, loserB, maker]);
+  const sent: TransactionInstruction[][] = [];
+  const { takeOver } = tending({
+    conn, d, live: true, self, ours: new Set([key(1), key(2)].map((k) => k.toBase58())),
+    takers: new Set([taker0.key.toBase58()]), maker: maker.key, show: async () => [], log: () => {},
+    send: async (_what, steps) => { sent.push(steps); return { kind: "sent", signature: "sig", slot: 1 }; },
+  });
+  let reads = 0;
+  const after = await takeOver(current, async () => {
+    reads++;
+    const taker = portfolio(20, 1000n * USD, [leg(a, LONG, 1n)]);
+    current = seenOf([a, b], [taker, loserB, maker]);
+    return current;
+  });
+  assert.equal(sent.length, 2);
+  assert.equal(reads, 2);
+  assert.deepEqual(refreshMarkets(sent[0], taker0.key), []);
+  assert.deepEqual(refreshMarkets(sent[1], taker0.key), [key(1).toBase58()]);
+  assert.ok(after.portfolios.some((p) => p.key.equals(taker0.key) && p.value.legs.some((l) => l.market.equals(key(1)))));
+});
+
+test("takeOver takes a later underwater leg when the first has no compatible taker", async () => {
+  const a = market(), b = market({ marketId: 2n });
+  const first = leg(a, LONG, 10n, { lockedMm: 0n });
+  const second = leg(b, LONG, 10n, { lockedMm: 24n * USD });
+  const loser = portfolio(10, 0n, [first, second]);
+  const taker = portfolio(20, 1000n * USD, [leg(a, SHORT, 1n)]);
+  const maker = portfolio(30, USD, []);
+  maker.value.matcherCtx = matcherCtx;
+  assert.equal(keeper.takerFor([taker], first, a), null);
+  assert.ok(keeper.takerFor([taker], second, b));
+  assert.deepEqual(keeper.takeable(loser.value, known(a, b), 0n).map((l) => l.marketId), [1n, 2n]);
+  const logs: string[] = [], sent: string[] = [];
+  const { takeOver } = tending({
+    conn, d, live: true, self, ours: new Set([key(1), key(2)].map((k) => k.toBase58())),
+    takers: new Set([taker.key.toBase58()]), maker: maker.key, show: async () => [], log: (l) => logs.push(l),
+    send: async (what) => { sent.push(what); return { kind: "sent", signature: "sig", slot: 1 }; },
+  });
+  await takeOver(seenOf([a, b], [loser, taker, maker]), async () => seenOf([a, b], [loser, taker, maker]));
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].includes(key(2).toBase58().slice(0, 6)));
+  assert.equal(logs.filter((l) => l.startsWith("ALARM")).length, 0);
+});
+
+test("sellOff re-reads after a confirmed sale and shows each market once across smaller retries", async () => {
+  const a = market(), b = market({ marketId: 2n });
+  const seller0 = portfolio(20, 0n, [leg(a, LONG, 10n), leg(b, LONG, 10n)]);
+  const maker = portfolio(30, USD, []);
+  maker.value.matcherCtx = matcherCtx;
+  let current = seenOf([a, b], [seller0, maker]);
+  const shown: string[] = [], sent: TransactionInstruction[][] = [];
+  let refusedOnce = false, reads = 0;
+  const { sellOff } = tending({
+    conn, d, live: true, self, ours: new Set([key(1), key(2)].map((k) => k.toBase58())),
+    takers: new Set([seller0.key.toBase58()]), maker: maker.key, log: () => {},
+    show: async (market) => { shown.push(market.toBase58()); return []; },
+    send: async (_what, steps) => {
+      sent.push(steps);
+      if (!refusedOnce) { refusedOnce = true; return { kind: "refused", refused: 1, text: "no" } satisfies Outcome; }
+      return { kind: "sent", signature: "sig", slot: 1 };
+    },
+  });
+  await sellOff(current, async () => {
+    reads++;
+    const seller = reads === 1 ? portfolio(20, 0n, [leg(b, LONG, 10n)]) : portfolio(20, 0n, []);
+    current = seenOf([a, b], [seller, maker]);
+    return current;
+  });
+  assert.deepEqual(shown, [key(1).toBase58(), key(2).toBase58()]);
+  assert.equal(reads, 2);
+  assert.ok(sent.length >= 3);
+  const sellerRefresh = (steps: TransactionInstruction[]) =>
+    steps.find((s) => s.data[0] === 10 && s.keys[1].pubkey.equals(seller0.key))!;
+  assert.deepEqual(sellerRefresh(sent[2]).keys.slice(2).map((k) => k.pubkey.toBase58()), [key(2).toBase58()]);
 });
