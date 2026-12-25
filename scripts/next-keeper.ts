@@ -57,9 +57,26 @@ async function send(what: string, steps: TransactionInstruction[]): Promise<Outc
 
 const feeds = feedsOf({ conn, payer, oracle, live: LIVE, send, log });
 let priced: Feed[] = [];
-/** One step of the mark towards the feed. */
+/** One step of the mark towards the feed. Several markets that need a price share one Wormhole verification. */
 const givePrice = (f: Feed, why: string) => feeds.withGoodFeed(f, f.maxFeedAge, `${f.symbol} price (${why})`,
   [feeds.record(f), adapter.crank(oracle, d.program, f.adapter, f.market)]);
+const givePrices = async (due: { f: Feed; why: string }[]) => {
+  if (due.length === 0) return;
+  if (due.length === 1) {
+    await givePrice(due[0].f, due[0].why).catch((e) => log(`WARNING: ${due[0].f.symbol} got no price: ${errText(e)}`));
+    return;
+  }
+  try {
+    await feeds.withGoodFeeds(due.map((x) => x.f), (f) => f.maxFeedAge, (f) => {
+      const why = due.find((x) => x.f === f)!.why;
+      return `${f.symbol} price (${why})`;
+    }, (f) => [feeds.record(f), adapter.crank(oracle, d.program, f.adapter, f.market)]);
+  } catch (e) {
+    log(`WARNING: batched prices failed (${errText(e)}), each market on its own`);
+    for (const { f, why } of due)
+      await givePrice(f, why).catch((err) => log(`WARNING: ${f.symbol} got no price: ${errText(err)}`));
+  }
+};
 async function show(market: PublicKey, amm: { program: PublicKey; context: PublicKey }) {
   const account = await conn.getAccountInfo(amm.context);
   if (!account) throw new Error("the maker names no matcher");
@@ -105,10 +122,10 @@ async function main() {
       log(`alive: ${states.join(", ")}, ${seen.portfolios.length} portfolios, ${(lamports / 1e9).toFixed(4)} SOL`);
     }
     if (lamports >= MIN_LAMPORTS) {
-      for (const p of priced) {
+      await givePrices(priced.flatMap((p) => {
         const why = wants.get(p.market.toBase58());
-        if (why) await givePrice(p, why).catch((e) => log(`WARNING: ${p.symbol} got no price: ${errText(e)}`));
-      }
+        return why ? [{ f: p, why }] : [];
+      }));
       seen = await visitAll(wants.size && LIVE ? await read() : seen, read);
     } else log(`ALARM: only ${(lamports / 1e9).toFixed(4)} SOL left: takeovers only`);
     await takeOver(seen);

@@ -7,15 +7,16 @@
  * and pays. Without `--live` the
  * first trade of each is simulated. It can be started again at any time.
  */
-import { Connection, Keypair, PublicKey, type TransactionInstruction } from "@solana/web3.js";
+import { Connection, Keypair, PublicKey, type AccountInfo, type TransactionInstruction } from "@solana/web3.js";
 import * as fs from "fs";
 import { assertCluster, manifestCluster } from "../src/lean/cluster.js";
 import { errText, maskSecrets } from "../src/lean/mask.js";
-import { attempt, findAll, readAll } from "../src/next/chain.js";
+import { attempt, caughtUp } from "../src/next/chain.js";
 import * as core from "../src/next/core.js";
 import { feedsOf } from "../src/next/feed.js";
 import { towards } from "../src/next/positions.js";
-import { isRecord, PROP_AMM_SIZE, readPropAmm } from "../src/next/records.js";
+import { isRecord, MARKET_SIZE, PORTFOLIO_SIZE, PROP_AMM_SIZE, readMarket, readPortfolio, readPropAmm,
+  type Market } from "../src/next/records.js";
 
 const file = process.argv[2];
 if (!file || file.startsWith("--")) throw new Error("usage: next-trade.ts <deployment.json> [--flat] [--live]");
@@ -34,10 +35,11 @@ const d: core.DexKeys = { program: pub(plan.core), dex: pub(plan.dex), mint: pub
 const conn = new Connection(env("RPC_URL"), "confirmed");
 const me = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(env("TRADER_KEY"), "utf8"))));
 const marketOf = new Map<string, string>(plan.markets.map((m: { symbol: string; market: string }) => [m.symbol, m.market]));
+const uniq = (keys: PublicKey[]) => [...new Map(keys.map((k) => [k.toBase58(), k])).values()];
 
 async function main() {
   await assertCluster(conn, manifestCluster(plan) ?? "mainnet");
-  const keys = await findAll(conn, d.program, d.dex), makerKey = pub(plan.maker);
+  const makerKey = pub(plan.maker);
   let ours = 0;
   const send = async (what: string, steps: TransactionInstruction[]) => {
     const o = await attempt(conn, me, steps, { live: LIVE, minContextSlot: ours });
@@ -46,26 +48,38 @@ async function main() {
   };
   const prices = feedsOf({ conn, payer: me, oracle: pub(plan.oracleAdapter), live: LIVE, send, log });
   const feeds = await prices.open(plan.markets);
+  const read = (keys: PublicKey[]) => caughtUp(() => conn.getMultipleAccountsInfoAndContext(keys,
+    { commitment: "confirmed", minContextSlot: ours || undefined }));
+  const portfolioAt = (key: PublicKey, account: AccountInfo<Buffer> | null) => {
+    if (!account?.owner.equals(d.program) || !isRecord(account.data, PORTFOLIO_SIZE, "PFLO"))
+      throw new Error(`there is no portfolio ${key.toBase58()}`);
+    return { key, value: readPortfolio(account.data) };
+  };
   for (const t of plan.traders as { portfolio: string; positions: Record<string, string> }[]) {
     const wanted = new Map(Object.entries(t.positions).map(([symbol, q]) => {
       const market = marketOf.get(symbol);
       if (!market) throw new Error(`the deployment has no market ${symbol}`);
       return [market, FLAT ? 0n : BigInt(q)] as const;
     }));
+    const takerKey = pub(t.portfolio), wantedMarkets = [...wanted.keys()].map(pub);
     for (let n = 0; ; n++) {
       if (n === MOST_TRADES) throw new Error(`${t.portfolio}: not there after ${n} trades`);
-      const seen = await readAll(conn, d.program, keys, ours || undefined);
-      const find = (k: PublicKey) => {
-        const p = seen.portfolios.find((x) => x.key.equals(k));
-        if (!p) throw new Error(`there is no portfolio ${k.toBase58()}`);
-        return p;
-      };
-      const taker = find(pub(t.portfolio)), maker = find(makerKey);
+      const first = await read([takerKey, makerKey, ...wantedMarkets]);
+      const makerSeen = portfolioAt(makerKey, first.value[1]);
+      const relevant = uniq([...wantedMarkets, ...portfolioAt(takerKey, first.value[0]).value.legs.map((l) => l.market),
+        ...makerSeen.value.legs.map((l) => l.market)]);
+      const seen = await read([takerKey, makerKey, makerSeen.value.matcherCtx, ...relevant]);
+      const taker = portfolioAt(takerKey, seen.value[0]), maker = portfolioAt(makerKey, seen.value[1]);
       if (!taker.value.owner.equals(me.publicKey)) throw new Error(`${t.portfolio} is not a portfolio of this key`);
-      const context = await conn.getAccountInfo(maker.value.matcherCtx);
+      const context = seen.value[2];
       if (!context || !isRecord(context.data, PROP_AMM_SIZE, "MRET")) throw new Error("the maker names no PropAMM");
+      const markets = new Map<string, Market>();
+      relevant.forEach((k, i) => {
+        const a = seen.value[3 + i];
+        if (a?.owner.equals(d.program) && isRecord(a.data, MARKET_SIZE, "MKTP")) markets.set(k.toBase58(), readMarket(a.data));
+      });
       const amm = readPropAmm(context.data);
-      const orders = towards(taker.value, seen.markets, wanted, amm.maxFillQty, WORST_BPS);
+      const orders = towards(taker.value, markets, wanted, amm.maxFillQty, WORST_BPS);
       if (orders.length === 0) { log(`${t.portfolio}: there, after ${n} trades`); break; }
       const real = await prices.show(feeds, orders.map((x) => x.market),
         { program: context.owner, context: maker.value.matcherCtx, maxAge: amm.maxAge });
