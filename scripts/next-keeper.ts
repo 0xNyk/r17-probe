@@ -19,8 +19,8 @@ import * as adapter from "../src/next/adapter.js";
 import { attempt, findAll, readAll, type Outcome, type Seen } from "../src/next/chain.js";
 import type { DexKeys } from "../src/next/core.js";
 import { feedsOf, type Feed } from "../src/next/feed.js";
-import { POLICY, gapBps, wanted } from "../src/next/prices.js";
-import { readPropAmm } from "../src/next/records.js";
+import { POLICY, gapBps, publicationDue, wanted } from "../src/next/prices.js";
+import { readAdapter, readPropAmm } from "../src/next/records.js";
 import { tending } from "../src/next/tend.js";
 
 const file = process.argv[2];
@@ -66,6 +66,29 @@ async function show(market: PublicKey, amm: { program: PublicKey; context: Publi
   return feeds.show(priced, [market], { ...amm, maxAge: readPropAmm(account.data).maxAge });
 }
 
+/**
+ * Writes the feed into the adapter when that publication is getting old. Between two price steps the keeper would
+ * leave `baseTime` minutes old, and `Note` refuses anything older than the PropAMM's `maxAge`, so a stranger cannot
+ * trade or close while the market is quiet. A price step uses the adapter's longer `maxFeedAge`, so this still runs
+ * after it. The Pyth account is posted only when it is too old for `maxAge`; the record is always sent.
+ */
+async function refreshPublications(seen: Seen, lamports: number) {
+  const holder = seen.portfolios.find((p) => p.key.equals(maker));
+  if (!holder) return;
+  const accounts = await conn.getMultipleAccountsInfo([holder.value.matcherCtx, ...priced.map((p) => p.adapter)]);
+  const amm = accounts[0];
+  if (!amm) return;
+  const maxAge = readPropAmm(amm.data).maxAge, now = BigInt(Math.floor(Date.now() / 1000));
+  for (const [i, p] of priced.entries()) {
+    const account = accounts[i + 1];
+    if (!account) continue;
+    try {
+      if (!publicationDue(readAdapter(account.data).baseTime, now, maxAge, lamports, MIN_LAMPORTS)) continue;
+      await feeds.withGoodFeed(p, maxAge, `${p.symbol} publication`, [feeds.record(p)]);
+    } catch (e) { log(`WARNING: ${p.symbol} publication: ${errText(e)}`); }
+  }
+}
+
 const { visitAll, takeOver, matcherOf, sellOff } = tending({ conn, d, live: LIVE, self: payer.publicKey,
   ours: new Set(plan.markets.map((m: { market: string }) => m.market)), takers, maker, show, send, log });
 
@@ -109,6 +132,8 @@ async function main() {
         const why = wants.get(p.market.toBase58());
         if (why) await givePrice(p, why).catch((e) => log(`WARNING: ${p.symbol} got no price: ${errText(e)}`));
       }
+      // after a price step: that step may record a Pyth time that is still too old for Note
+      await refreshPublications(seen, lamports);
       seen = await visitAll(wants.size && LIVE ? await read() : seen, read);
     } else log(`ALARM: only ${(lamports / 1e9).toFixed(4)} SOL left: takeovers only`);
     await takeOver(seen);

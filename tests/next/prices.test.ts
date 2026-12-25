@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { atPrice, isNearlyShort, wanted } from "../../src/next/prices.js";
-import type { Market, Portfolio } from "../../src/next/records.js";
+import * as adapter from "../../src/next/adapter.js";
 import type { At } from "../../src/next/keeper.js";
+import { atPrice, isNearlyShort, publicationDue, wanted } from "../../src/next/prices.js";
+import type { Market, Portfolio } from "../../src/next/records.js";
 import { COIN, K0, LONG, SHORT, USD, key, known, leg, market, portfolio } from "./world.js";
 
 const M = key(1).toBase58(), M2 = key(2).toBase58();
@@ -56,4 +57,26 @@ test("a gain in one market carries a loss in another, and both prices are wanted
     new Map([[M, BigInt(x * 1e6)], [M2, BigInt(y * 1e6)]]), 1001n, new Set()).keys()].sort();
   assert.deepEqual(wants(99, 99), []);
   assert.deepEqual(wants(99, 101), [M, M2].sort());
+});
+
+test("a publication is recorded again once it is older than half of the PropAMM's maxAge", () => {
+  const due = (age: bigint, lamports = 1e9, min = 5e7, maxAge = 15n) =>
+    publicationDue(1_000n, 1_000n + age, maxAge, lamports, min);
+  assert.equal(due(0n), false);
+  assert.equal(due(7n), false); // 7 * 2 <= 15: Note still takes it, and withGoodFeed would skip a young Pyth account
+  assert.equal(due(8n), true);
+  assert.equal(due(15n), true);
+  assert.equal(due(847n), true); // the live BTC adapter, quiet market
+  assert.equal(publicationDue(0n, 1_000n, 15n, 1e9, 5e7), true); // never recorded
+  assert.equal(publicationDue(1_010n, 1_000n, 15n, 1e9, 5e7), false); // clock a little ahead
+  assert.equal(due(8n, 5e7 - 1, 5e7), false); // below MIN_SOL: takeovers only
+  assert.equal(due(8n, 5e7, 5e7), true);
+  assert.equal(due(8n, 1e9, 5e7, 0n), false);
+});
+
+test("a publication refresh records the adapter and leaves the mark where the last price step put it", () => {
+  const recorded = adapter.record(key(1), key(2), key(3), adapter.FEED.pyth);
+  const cranked = adapter.crank(key(1), key(4), key(2), key(5));
+  assert.deepEqual([...recorded.data], [2, adapter.FEED.pyth]);
+  assert.equal(cranked.data[0], 1);
 });

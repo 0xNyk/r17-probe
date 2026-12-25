@@ -136,7 +136,8 @@ markets, closes what is broke, takes over what is at risk and sells that to the 
 can run one, and it is good to have more than one: if nobody comes in time, buffers pay.
 
 It gives a price only when it is needed: when the market's price is more than 2% away, or when somebody comes close to being at risk, or
-before the price gets too old. Who trades brings a new price along.
+before the price gets too old. Between those moments it still records the adapter's publication before the PropAMM would refuse it as old,
+so anybody can quote while the market is quiet. Who trades brings a new price along.
 
 ## A round of your own
 

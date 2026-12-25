@@ -57,6 +57,17 @@ export function isNearlyShort(p: Portfolio, markets: Markets, prices: ReadonlyMa
 
 export type Why = "first price" | "due" | "far" | "somebody is short";
 
+/**
+ * Whether the adapter's recorded publication has to be written again. `Note` refuses one older than the PropAMM's
+ * `maxAge`, so it is due once it is older than half of that, as the Pyth account is kept. Below `minLamports` the
+ * keeper only takes over. A price step records as well, and can still leave a publication that is too old for `Note`.
+ */
+export function publicationDue(baseTime: bigint, now: bigint, maxAge: bigint, lamports: number, minLamports: number): boolean {
+  if (lamports < minLamports || maxAge <= 0n) return false;
+  const age = now > baseTime ? now - baseTime : 0n;
+  return age * 2n > maxAge;
+}
+
 /** The markets that want a price now, and why. `following` are those that were far away and are not near yet. */
 export function wanted(portfolios: At<Portfolio>[], markets: Markets, prices: ReadonlyMap<string, bigint>, slot: bigint,
   following: ReadonlySet<string>, policy = POLICY): Map<string, Why> {
